@@ -1,0 +1,12 @@
+{
+  "name": "kotodama-typing-ws-relay",
+  "version": "1.0.0",
+  "description": "SharePoint SPFx タイピングバトル用 軽量WebSocket対戦中継サーバー（Render無料枠対応・ゼロ依存）",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
