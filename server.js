@@ -67,6 +67,7 @@ class WSClient {
     this._fragments = [];
     this._fragmentOpcode = 0;
     this.missedPings = 0;
+    this.lastSeen = Date.now();
     this._closed = false;
 
     socket.on('data', (chunk) => this._onData(chunk));
@@ -148,6 +149,7 @@ class WSClient {
 
       this._buffer = this._buffer.subarray(frameLen);
       this.missedPings = 0;
+      this.lastSeen = Date.now();
 
       if (opcode === 0x8) {
         this._sendFrame(0x8, Buffer.alloc(0));
@@ -387,12 +389,14 @@ function getUserIdentityKey(client) {
 function enforceSingleSession(client, forceTakeover = false) {
   const myKey = getUserIdentityKey(client);
   if (!myKey) return true;
+  const now = Date.now();
   for (const other of Array.from(clients.values())) {
     if (other.id === client.id) continue;
     if (getUserIdentityKey(other) === myKey) {
-      // 同一タブ(同じtabId)からの再接続は古いソケットを静かに閉じてそのまま許可
+      // 同一タブ再接続 または 12秒以上ハートビートがない幽霊セッションは静かに削除して許可
       const isSameTabReconnect = Boolean(client.tabId && other.tabId && client.tabId === other.tabId);
-      if (isSameTabReconnect) {
+      const isStaleGhost = now - (other.lastSeen || 0) > 12000;
+      if (isSameTabReconnect || isStaleGhost) {
         leaveRoom(other);
         try {
           other.socket.end();
@@ -445,6 +449,8 @@ function cleanupDuplicateWaitingRooms(client) {
 }
 
 function handleClientMessage(client, msg) {
+  client.lastSeen = Date.now();
+  if (msg.type === 'hb') return;
   switch (msg.type) {
     case 'set_name': {
       applyIdentity(client, msg);
