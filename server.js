@@ -376,6 +376,31 @@ function applyIdentity(client, msg) {
   if (msg.channel === 'normal' || msg.channel === 'break') client.channel = msg.channel;
 }
 
+function getUserIdentityKey(client) {
+  const raw = (client.email || client.name || '').trim().toLowerCase();
+  if (!raw || raw === 'ゲスト' || raw === 'プレイヤー' || /^プレイヤー\d+$/.test(raw)) return '';
+  return raw;
+}
+
+function enforceSingleSession(client) {
+  const myKey = getUserIdentityKey(client);
+  if (!myKey) return;
+  for (const other of Array.from(clients.values())) {
+    if (other.id === client.id) continue;
+    if (getUserIdentityKey(other) === myKey) {
+      other.sendJSON({
+        type: 'session_replaced',
+        message: '別の端末またはタブで同じユーザーが接続したため、このセッションを終了しました。',
+      });
+      leaveRoom(other);
+      try {
+        other.socket.end();
+      } catch {}
+      other._handleClose();
+    }
+  }
+}
+
 function cleanupDuplicateWaitingRooms(client) {
   const myKey = (client.email || client.name || '').trim().toLowerCase();
   if (!myKey) return;
@@ -394,6 +419,7 @@ function handleClientMessage(client, msg) {
   switch (msg.type) {
     case 'set_name': {
       applyIdentity(client, msg);
+      enforceSingleSession(client);
       client.sendJSON({
         type: 'welcome',
         id: client.id,
@@ -413,6 +439,7 @@ function handleClientMessage(client, msg) {
     case 'create_room': {
       leaveRoom(client);
       applyIdentity(client, msg);
+      enforceSingleSession(client);
       cleanupDuplicateWaitingRooms(client);
       const roomId = generateRoomCode();
       const chosenMaxHp = ALLOWED_MAX_HPS.includes(Number(msg.maxHp)) ? Number(msg.maxHp) : DEFAULT_MAX_HP;
@@ -460,8 +487,15 @@ function handleClientMessage(client, msg) {
         client.sendJSON({ type: 'error', message: 'このルームは対戦中です。' });
         return;
       }
-      leaveRoom(client);
       applyIdentity(client, msg);
+      const myKey = getUserIdentityKey(client);
+      const hostKey = room.players[0] ? getUserIdentityKey(room.players[0]) : '';
+      if (myKey && hostKey && myKey === hostKey) {
+        client.sendJSON({ type: 'error', message: '同一ユーザー同士では対戦できません。' });
+        return;
+      }
+      enforceSingleSession(client);
+      leaveRoom(client);
       resetPlayerBattleState(client, room.settings.maxHp || DEFAULT_MAX_HP);
       room.players.push(client);
       client.roomId = room.id;
