@@ -46,6 +46,7 @@ class WSClient {
     this.id = id;
     this.name = 'プレイヤー';
     this.email = '';
+    this.tabId = '';
     this.rankTitle = '見習い';
     this.avatar = '';
     this.channel = 'normal'; // 'normal' | 'break'
@@ -65,7 +66,7 @@ class WSClient {
     this._buffer = Buffer.alloc(0);
     this._fragments = [];
     this._fragmentOpcode = 0;
-    this.isAlive = true;
+    this.missedPings = 0;
     this._closed = false;
 
     socket.on('data', (chunk) => this._onData(chunk));
@@ -146,7 +147,7 @@ class WSClient {
       }
 
       this._buffer = this._buffer.subarray(frameLen);
-      this.isAlive = true;
+      this.missedPings = 0;
 
       if (opcode === 0x8) {
         this._sendFrame(0x8, Buffer.alloc(0));
@@ -157,7 +158,7 @@ class WSClient {
         this._sendFrame(0xA, payload);
       } else if (opcode === 0xA) {
         // Pong received
-        this.isAlive = true;
+        this.missedPings = 0;
       } else if (opcode === 0x1 || opcode === 0x0) {
         if (opcode === 0x1) {
           this._fragments = [payload];
@@ -371,6 +372,7 @@ function finishMatch(room, reason) {
 function applyIdentity(client, msg) {
   if (msg.name) client.name = String(msg.name).trim().slice(0, 24) || client.name;
   if (msg.email) client.email = String(msg.email).trim().slice(0, 80);
+  if (msg.tabId) client.tabId = String(msg.tabId).trim().slice(0, 48);
   if (msg.rankTitle) client.rankTitle = String(msg.rankTitle).trim().slice(0, 20) || client.rankTitle;
   if (typeof msg.avatar === 'string') client.avatar = sanitizeAvatar(msg.avatar);
   if (msg.channel === 'normal' || msg.channel === 'break') client.channel = msg.channel;
@@ -388,10 +390,14 @@ function enforceSingleSession(client) {
   for (const other of Array.from(clients.values())) {
     if (other.id === client.id) continue;
     if (getUserIdentityKey(other) === myKey) {
-      other.sendJSON({
-        type: 'session_replaced',
-        message: '別の端末またはタブで同じユーザーが接続したため、このセッションを終了しました。',
-      });
+      // 同一タブ(同じtabId)からの再接続の場合は誤検知防止のため通知せず古いソケットだけ静かに閉じる
+      const isSameTabReconnect = Boolean(client.tabId && other.tabId && client.tabId === other.tabId);
+      if (!isSameTabReconnect) {
+        other.sendJSON({
+          type: 'session_replaced',
+          message: '別の端末またはタブで同じユーザーが接続したため、このセッションを終了しました。',
+        });
+      }
       leaveRoom(other);
       try {
         other.socket.end();
@@ -748,20 +754,20 @@ server.on('upgrade', (req, socket) => {
   });
 });
 
-// Keep-alive ping & dead socket cleanup for Render proxy
+// Keep-alive ping & dead socket cleanup for Render proxy (2 missed pings = ~60s)
 setInterval(() => {
   for (const c of Array.from(clients.values())) {
-    if (!c.isAlive) {
+    if (c.missedPings >= 2) {
       try {
         c.socket.destroy();
       } catch {}
       c._handleClose();
       continue;
     }
-    c.isAlive = false;
+    c.missedPings += 1;
     c.ping();
   }
-}, 25000);
+}, 30000);
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`WS Relay Server listening on port ${PORT}`);
