@@ -384,27 +384,50 @@ function getUserIdentityKey(client) {
   return raw;
 }
 
-function enforceSingleSession(client) {
+function enforceSingleSession(client, forceTakeover = false) {
   const myKey = getUserIdentityKey(client);
-  if (!myKey) return;
+  if (!myKey) return true;
   for (const other of Array.from(clients.values())) {
     if (other.id === client.id) continue;
     if (getUserIdentityKey(other) === myKey) {
-      // 同一タブ(同じtabId)からの再接続の場合は誤検知防止のため通知せず古いソケットだけ静かに閉じる
+      // 同一タブ(同じtabId)からの再接続は古いソケットを静かに閉じてそのまま許可
       const isSameTabReconnect = Boolean(client.tabId && other.tabId && client.tabId === other.tabId);
-      if (!isSameTabReconnect) {
+      if (isSameTabReconnect) {
+        leaveRoom(other);
+        try {
+          other.socket.end();
+        } catch {}
+        other._handleClose();
+        continue;
+      }
+
+      if (forceTakeover) {
+        // ユーザーが明示的に「この端末で使う」を押した場合のみ古い端末を切断
         other.sendJSON({
           type: 'session_replaced',
-          message: '別の端末またはタブで同じユーザーが接続したため、このセッションを終了しました。',
+          message: '別の端末で「この端末で使う」が選択されたため、この画面を終了しました。',
         });
+        leaveRoom(other);
+        try {
+          other.socket.end();
+        } catch {}
+        other._handleClose();
+      } else {
+        // 先勝ち：既存の端末（プレイ中含む）は絶対に中断させず、後から来た2台目をブロック
+        client.sendJSON({
+          type: 'session_replaced',
+          message: 'すでに別の端末またはタブで同じユーザーが接続中です。同時アクセスはできません。',
+        });
+        leaveRoom(client);
+        try {
+          client.socket.end();
+        } catch {}
+        client._handleClose();
+        return false;
       }
-      leaveRoom(other);
-      try {
-        other.socket.end();
-      } catch {}
-      other._handleClose();
     }
   }
+  return true;
 }
 
 function cleanupDuplicateWaitingRooms(client) {
@@ -425,7 +448,7 @@ function handleClientMessage(client, msg) {
   switch (msg.type) {
     case 'set_name': {
       applyIdentity(client, msg);
-      enforceSingleSession(client);
+      if (!enforceSingleSession(client, Boolean(msg.forceTakeover))) return;
       client.sendJSON({
         type: 'welcome',
         id: client.id,
@@ -445,7 +468,7 @@ function handleClientMessage(client, msg) {
     case 'create_room': {
       leaveRoom(client);
       applyIdentity(client, msg);
-      enforceSingleSession(client);
+      if (!enforceSingleSession(client, false)) return;
       cleanupDuplicateWaitingRooms(client);
       const roomId = generateRoomCode();
       const chosenMaxHp = ALLOWED_MAX_HPS.includes(Number(msg.maxHp)) ? Number(msg.maxHp) : DEFAULT_MAX_HP;
@@ -500,7 +523,7 @@ function handleClientMessage(client, msg) {
         client.sendJSON({ type: 'error', message: '同一ユーザー同士では対戦できません。' });
         return;
       }
-      enforceSingleSession(client);
+      if (!enforceSingleSession(client, false)) return;
       leaveRoom(client);
       resetPlayerBattleState(client, room.settings.maxHp || DEFAULT_MAX_HP);
       room.players.push(client);
