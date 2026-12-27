@@ -4,22 +4,29 @@ const http = require('http');
 const crypto = require('crypto');
 
 const PORT = Number(process.env.PORT) || 3000;
-const ALLOWED_ORIGINS = process.env.ALLOWED_ORIGINS || '*';
+const ALLOWED_ORIGINS = process.env.ALLOWED_ORIGINS || 'https://ssjm.sharepoint.com';
 const ALLOWED_MAX_HPS = [150, 250, 400];
 const HP_TO_DURATION = { 150: 120, 250: 240, 400: 360 };
 const DEFAULT_MAX_HP = 250;
 const ALLOWED_DIFFS = ['easy', 'normal', 'hard', 'kanji', 'english', 'english_hard', 'symbols', 'p_dash', 'all'];
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
+function normalizeOrigin(origin) {
+  return String(origin || '').trim().replace(/\/+$/, '').toLowerCase();
+}
+
+function isOriginAllowed(origin) {
+  if (ALLOWED_ORIGINS.trim() === '*') return true;
+  const norm = normalizeOrigin(origin);
+  if (!norm) return false;
+  const allowedList = ALLOWED_ORIGINS.split(',').map(normalizeOrigin).filter(Boolean);
+  return allowedList.includes(norm);
+}
+
 function setCorsHeaders(req, res) {
-  const origin = req.headers.origin || '*';
-  if (ALLOWED_ORIGINS === '*') {
-    res.setHeader('Access-Control-Allow-Origin', origin);
-  } else {
-    const allowed = ALLOWED_ORIGINS.split(',').map((s) => s.trim());
-    if (allowed.includes(origin)) {
-      res.setHeader('Access-Control-Allow-Origin', origin);
-    }
+  const origin = req.headers.origin || '';
+  if (isOriginAllowed(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin || '*');
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
@@ -56,6 +63,9 @@ class WSClient {
     this.currentWordIndex = 0;
     this.currentProgress = 0;
     this._buffer = Buffer.alloc(0);
+    this._fragments = [];
+    this._fragmentOpcode = 0;
+    this.isAlive = true;
     this._closed = false;
 
     socket.on('data', (chunk) => this._onData(chunk));
@@ -105,6 +115,7 @@ class WSClient {
     while (this._buffer.length >= 2) {
       const firstByte = this._buffer[0];
       const secondByte = this._buffer[1];
+      const fin = (firstByte & 0x80) !== 0;
       const opcode = firstByte & 0x0f;
       const masked = (secondByte & 0x80) !== 0;
       let payloadLen = secondByte & 0x7f;
@@ -135,6 +146,7 @@ class WSClient {
       }
 
       this._buffer = this._buffer.subarray(frameLen);
+      this.isAlive = true;
 
       if (opcode === 0x8) {
         this._sendFrame(0x8, Buffer.alloc(0));
@@ -143,11 +155,25 @@ class WSClient {
         return;
       } else if (opcode === 0x9) {
         this._sendFrame(0xA, payload);
-      } else if (opcode === 0x1) {
-        try {
-          const msg = JSON.parse(payload.toString('utf8'));
-          handleClientMessage(this, msg);
-        } catch {}
+      } else if (opcode === 0xA) {
+        // Pong received
+        this.isAlive = true;
+      } else if (opcode === 0x1 || opcode === 0x0) {
+        if (opcode === 0x1) {
+          this._fragments = [payload];
+          this._fragmentOpcode = 0x1;
+        } else if (this._fragmentOpcode === 0x1) {
+          this._fragments.push(payload);
+        }
+        if (fin && this._fragmentOpcode === 0x1) {
+          const fullPayload = Buffer.concat(this._fragments);
+          this._fragments = [];
+          this._fragmentOpcode = 0;
+          try {
+            const msg = JSON.parse(fullPayload.toString('utf8'));
+            handleClientMessage(this, msg);
+          } catch {}
+        }
       }
     }
   }
@@ -350,6 +376,20 @@ function applyIdentity(client, msg) {
   if (msg.channel === 'normal' || msg.channel === 'break') client.channel = msg.channel;
 }
 
+function cleanupDuplicateWaitingRooms(client) {
+  const myKey = (client.email || client.name || '').trim().toLowerCase();
+  if (!myKey) return;
+  for (const room of Array.from(rooms.values())) {
+    if (room.status === 'waiting' && room.players.length === 1) {
+      const host = room.players[0];
+      const hostKey = (host.email || host.name || '').trim().toLowerCase();
+      if (hostKey && hostKey === myKey && host.id !== client.id) {
+        leaveRoom(host);
+      }
+    }
+  }
+}
+
 function handleClientMessage(client, msg) {
   switch (msg.type) {
     case 'set_name': {
@@ -373,6 +413,7 @@ function handleClientMessage(client, msg) {
     case 'create_room': {
       leaveRoom(client);
       applyIdentity(client, msg);
+      cleanupDuplicateWaitingRooms(client);
       const roomId = generateRoomCode();
       const chosenMaxHp = ALLOWED_MAX_HPS.includes(Number(msg.maxHp)) ? Number(msg.maxHp) : DEFAULT_MAX_HP;
       const settings = {
@@ -406,6 +447,7 @@ function handleClientMessage(client, msg) {
     case 'join_room': {
       const code = String(msg.roomId || '').trim().toUpperCase();
       const room = rooms.get(code);
+      console.log(`[WS] join_room from=${client.id}(${msg.name || client.name}) code=${code} found=${Boolean(room)}`);
       if (!room) {
         client.sendJSON({ type: 'error', message: `ルーム「${code}」が見つかりません。` });
         return;
@@ -423,6 +465,7 @@ function handleClientMessage(client, msg) {
       resetPlayerBattleState(client, room.settings.maxHp || DEFAULT_MAX_HP);
       room.players.push(client);
       client.roomId = room.id;
+      console.log(`[WS] joined room=${room.id} players=${room.players.map((p) => p.name).join(',')}`);
       broadcastRoom(room, { type: 'room_joined', room: serializeRoom(room) });
       broadcastRoomList(room.channel);
       break;
@@ -633,6 +676,11 @@ const server = http.createServer((req, res) => {
 });
 
 server.on('upgrade', (req, socket) => {
+  if (!isOriginAllowed(req.headers.origin)) {
+    socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+    socket.destroy();
+    return;
+  }
   if (req.headers['upgrade']?.toLowerCase() !== 'websocket') {
     socket.destroy();
     return;
@@ -666,9 +714,19 @@ server.on('upgrade', (req, socket) => {
   });
 });
 
-// Keep-alive ping for Render proxy (prevents idle WebSocket disconnect)
+// Keep-alive ping & dead socket cleanup for Render proxy
 setInterval(() => {
-  for (const c of clients.values()) c.ping();
+  for (const c of Array.from(clients.values())) {
+    if (!c.isAlive) {
+      try {
+        c.socket.destroy();
+      } catch {}
+      c._handleClose();
+      continue;
+    }
+    c.isAlive = false;
+    c.ping();
+  }
 }, 25000);
 
 server.listen(PORT, '0.0.0.0', () => {
