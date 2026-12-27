@@ -407,26 +407,33 @@ function enforceSingleSession(client, forceTakeover = false) {
 
       if (forceTakeover) {
         // ユーザーが明示的に「この端末で使う」を押した場合のみ古い端末を切断
+        // Renderプロキシ経由でも確実に通知フレームが届くよう、先にマップから除外し300ms後にソケットを閉じる
         other.sendJSON({
           type: 'session_replaced',
           message: '別の端末で「この端末で使う」が選択されたため、この画面を終了しました。',
         });
+        clients.delete(other.id);
         leaveRoom(other);
-        try {
-          other.socket.end();
-        } catch {}
-        other._handleClose();
+        other._closed = true;
+        setTimeout(() => {
+          try {
+            other.socket.end();
+          } catch {}
+        }, 300);
       } else {
         // 先勝ち：既存の端末（プレイ中含む）は絶対に中断させず、後から来た2台目をブロック
         client.sendJSON({
           type: 'session_replaced',
           message: 'すでに別の端末またはタブで同じユーザーが接続中です。同時アクセスはできません。',
         });
+        clients.delete(client.id);
         leaveRoom(client);
-        try {
-          client.socket.end();
-        } catch {}
-        client._handleClose();
+        client._closed = true;
+        setTimeout(() => {
+          try {
+            client.socket.end();
+          } catch {}
+        }, 300);
         return false;
       }
     }
